@@ -56,3 +56,29 @@ Connect authenticated identity and scoped grant issuance to the existing
 application, add persistent review records, and test denied access across all
 entry points. Only after these gates and a deployment/security review should
 real cloud adapters or personal data be considered.
+
+
+## Integrated workspace (development branch)
+
+Open /grc from the dashboard after signing in. Configure GRC_ROLE_ASSIGNMENTS
+as a JSON object mapping stable authenticated Google subject identifiers (with
+the application's google: prefix) to PRIVACY_ANALYST, LEGAL_REVIEWER or ADMIN.
+Use separate accounts for requester and reviewer. No assignments means no
+privileged access. Set a strong random SESSION_SECRET (at least 32 characters),
+COOKIE_SECURE=true on HTTPS and REQUIRE_LOGIN=true for hosted use. Do not commit
+secrets. The existing demo approval and processor routes now resolve roles from
+trusted session identity, not the role sent by the browser. Existing DSR cases
+remain owner-scoped and the identity-assurance score remains simulated.
+
+Migration 5 persists risk, control proposals/reviews, DPIA screens, extraction
+grant requests and decisions, and evidence. The workspace is intentionally
+single-organisation and shared among explicitly configured staff; not multi-tenant.
+The control assessment becomes effective only after a separate reviewer approves
+the proposal. The extraction route is limited to fixed synthetic resources and
+field schemas; it requires a separate approval, expiry and, for the simulated
+international route, SCC/TIA evidence references. It stores evidence, not extracted
+payloads. The expiry value is metadata, not enforced deletion of client copies.
+No real cloud access, cryptographic export transport, automated retention purge,
+full DPIA workflow, validated contract evidence or ISMS certification is provided.
+The initial offline status table above describes the first commit, before this
+integration.

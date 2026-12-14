@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field, field_validator
 from database import connect
 from migrations import run_migrations
 
+from src.access_control import AccessDenied, Principal, authenticated_role
+from src.grc_workspace import install_grc_routes
 from src.audit import AuditLedger
 from src.consent import ConsentLedger, ConsentPropagationEngine
 from src.connectors import MockSystemConnector
@@ -79,7 +81,7 @@ class DSRSubmission(BaseModel):
 
 class ApprovalSubmission(BaseModel):
     action: str = Field(min_length=1, max_length=64)
-    role: ActorRole
+    role: ActorRole | None = None  # Legacy claim; never grants authority.
     approved: bool
     reason: str = Field(default="", max_length=1000)
 
@@ -167,6 +169,25 @@ def get_or_create_session_user(request: Request) -> str:
 
 def current_user(request: Request):
     return request.session.get("user")
+
+
+def grc_principal(request: Request) -> Principal:
+    user = current_user(request)
+    if not user or not str(user.get("id", "")).startswith("google:"):
+        raise HTTPException(401, "Authenticated staff account required")
+    raw = os.getenv("GRC_ROLE_ASSIGNMENTS", "{}")
+    try:
+        assignments = json.loads(raw)
+        if not isinstance(assignments, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in assignments.items()):
+            raise ValueError("Role assignments must map identity strings to role strings")
+        if assignments and (len(SESSION_SECRET) < 32 or SESSION_SECRET == "local-development-only-change-me"):
+            raise ValueError("Strong SESSION_SECRET required for privileged roles")
+        role = authenticated_role(user["id"], assignments)
+    except (ValueError, AccessDenied) as exc:
+        raise HTTPException(503, "Invalid staff security configuration") from exc
+    return Principal(user["id"], role)
 
 
 def require_access(request: Request):
@@ -544,11 +565,17 @@ def approval(case_id: str, payload: ApprovalSubmission, request: Request):
     owner_id = require_access(request)
     case = get_case(case_id, owner_id)
     ledger = ledger_from_case(case)
+    principal = grc_principal(request)
+    if payload.role is not None and payload.role != principal.role:
+        raise HTTPException(403, "Client role does not match assigned role")
+    if principal.role == ActorRole.REQUESTER:
+        raise HTTPException(403, "Assigned staff role required")
     governance = GovernanceEngine(ledger)
     approval_id = f"APR-{uuid4().hex[:8]}"
     approval_request = ApprovalRequest(approval_id, case_id, payload.action, ActorRole.PRIVACY_ANALYST, payload.reason)
     governance.request(approval_request)
-    decision = governance.decide(approval_request, payload.role, payload.approved, payload.reason)
+    ledger.append(case_id, "APPROVAL_ACTOR", {"actor_id": principal.actor_id, "role": principal.role.value})
+    decision = governance.decide(approval_request, principal.role, payload.approved, payload.reason)
     if payload.action == "LEGAL_REVIEW" and decision.approved:
         conn = db()
         conn.execute(
@@ -657,6 +684,9 @@ def processor_propagation(case_id: str, request: Request):
     owner_id = require_access(request)
     case = get_case(case_id, owner_id)
     ledger = ledger_from_case(case)
+    principal = grc_principal(request)
+    if principal.role not in {ActorRole.PRIVACY_ANALYST, ActorRole.LEGAL_REVIEWER, ActorRole.ADMIN}:
+        raise HTTPException(403, "Assigned staff role required")
     orchestrator = ProcessorOrchestrator(
         [ProcessorNode("Email Provider", "marketing", True, True), ProcessorNode("Analytics Provider", "analytics", True, False)],
         ledger,
@@ -683,3 +713,11 @@ def evidence(case_id: str, request: Request):
     ledger = ledger_from_case(case)
     return {"case_id": case_id, "evidence_type": "PrivacyOps case evidence", "status": case["status"],
             "audit_integrity": ledger.verify_integrity(), "events": ledger.events}
+
+
+@app.get("/grc")
+def grc_home():
+    return FileResponse(BASE_DIR / "static" / "grc.html")
+
+
+install_grc_routes(app, db, grc_principal)
