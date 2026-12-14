@@ -15,6 +15,9 @@ from pydantic import BaseModel, Field, field_validator
 from database import connect
 from migrations import run_migrations
 
+from src.access_control import AccessDenied, Principal, authenticated_role
+from src.grc_workspace import install_grc_routes
+from src.record_integrity import duplicate, lock_scope, payload_key
 from src.audit import AuditLedger
 from src.consent import ConsentLedger, ConsentPropagationEngine
 from src.connectors import MockSystemConnector
@@ -79,7 +82,7 @@ class DSRSubmission(BaseModel):
 
 class ApprovalSubmission(BaseModel):
     action: str = Field(min_length=1, max_length=64)
-    role: ActorRole
+    role: ActorRole | None = None  # Legacy claim; never grants authority.
     approved: bool
     reason: str = Field(default="", max_length=1000)
 
@@ -169,6 +172,25 @@ def current_user(request: Request):
     return request.session.get("user")
 
 
+def grc_principal(request: Request) -> Principal:
+    user = current_user(request)
+    if not user or not str(user.get("id", "")).startswith("google:"):
+        raise HTTPException(401, "Authenticated staff account required")
+    raw = os.getenv("GRC_ROLE_ASSIGNMENTS", "{}")
+    try:
+        assignments = json.loads(raw)
+        if not isinstance(assignments, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in assignments.items()):
+            raise ValueError("Role assignments must map identity strings to role strings")
+        if assignments and (len(SESSION_SECRET) < 32 or SESSION_SECRET == "local-development-only-change-me"):
+            raise ValueError("Strong SESSION_SECRET required for privileged roles")
+        role = authenticated_role(user["id"], assignments)
+    except (ValueError, AccessDenied) as exc:
+        raise HTTPException(503, "Invalid staff security configuration") from exc
+    return Principal(user["id"], role)
+
+
 def require_access(request: Request):
     if REQUIRE_LOGIN and not current_user(request):
         raise HTTPException(401, "Sign-in required for this deployment.")
@@ -232,8 +254,9 @@ def build_engine(payload: DSRSubmission):
     )
 
 
-def save_case(request, result, owner_id):
-    conn = db()
+def save_case(request, result, owner_id, conn=None):
+    own_connection = conn is None
+    conn = conn if conn is not None else db()
     conn.execute(
         """INSERT INTO cases
         (id, subject_email, request_type, jurisdiction, assurance_level, status, deadline,
@@ -247,8 +270,9 @@ def save_case(request, result, owner_id):
             json.dumps(result["audit"], default=str), request.created_at.isoformat(), owner_id,
         ),
     )
-    conn.commit()
-    conn.close()
+    if own_connection:
+        conn.commit()
+        conn.close()
 
 
 def get_case(case_id, owner_id):
@@ -422,10 +446,19 @@ def create_legal_decision(payload: LegalDecisionSubmission, request: Request):
                    "review_status": "DRAFT_FOR_HUMAN_REVIEW",
                    "notice": "Decision aid only. Confirm law applicability, provisions and outcome through human review. Saving this record does not execute the proposed outcome."})
     conn = db()
-    conn.execute("INSERT INTO legal_decisions (id, owner_id, framework, request_type, record_json, created_at, case_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                 (decision_id, owner_id, payload.framework, payload.request_type, json.dumps(record), now, payload.case_id))
-    conn.commit()
-    conn.close()
+    try:
+        lock_scope(conn, f"legal:{owner_id}")
+        submitted = payload.model_dump()
+        rows = conn.execute("SELECT id, record_json FROM legal_decisions WHERE owner_id=?", (owner_id,)).fetchall()
+        for row in rows:
+            existing = json.loads(row["record_json"])
+            if payload_key({key: existing.get(key) for key in submitted}) == payload_key(submitted):
+                duplicate(row["id"])
+        conn.execute("INSERT INTO legal_decisions (id, owner_id, framework, request_type, record_json, created_at, case_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (decision_id, owner_id, payload.framework, payload.request_type, json.dumps(record), now, payload.case_id))
+        conn.commit()
+    finally:
+        conn.close()
     return record
 
 
@@ -481,10 +514,19 @@ def create_vendor_assessment(payload: VendorRiskSubmission, request: Request):
     record.update(calculate_vendor_risk(payload))
     record.update({"id": assessment_id, "created_at": now, "owner_id": owner_id})
     conn = db()
-    conn.execute("INSERT INTO vendor_assessments (id, owner_id, vendor_name, framework, score_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                 (assessment_id, owner_id, payload.vendor_name, payload.framework, json.dumps(record), now))
-    conn.commit()
-    conn.close()
+    try:
+        lock_scope(conn, f"vendor:{owner_id}")
+        submitted = payload.model_dump()
+        rows = conn.execute("SELECT id, score_json FROM vendor_assessments WHERE owner_id=?", (owner_id,)).fetchall()
+        for row in rows:
+            existing = json.loads(row["score_json"])
+            if payload_key({key: existing.get(key) for key in submitted}, unordered=("safeguards",)) == payload_key(submitted, unordered=("safeguards",)):
+                duplicate(row["id"])
+        conn.execute("INSERT INTO vendor_assessments (id, owner_id, vendor_name, framework, score_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                     (assessment_id, owner_id, payload.vendor_name, payload.framework, json.dumps(record), now))
+        conn.commit()
+    finally:
+        conn.close()
     return record
 
 
@@ -525,17 +567,21 @@ def case_detail(case_id: str, request: Request):
 def create_case(payload: DSRSubmission, request: Request):
     owner_id = require_access(request)
     conn = db()
-    existing = conn.execute(
-        "SELECT id FROM cases WHERE owner_id=? AND lower(subject_email)=lower(?) AND request_type=? AND jurisdiction=? LIMIT 1",
-        (owner_id, payload.subject_email, payload.request_type.value, payload.jurisdiction),
-    ).fetchone()
-    conn.close()
-    if existing:
-        raise HTTPException(409, detail=f"Duplicate DSR detected. Existing case: {existing['id']}")
-    engine = build_engine(payload)
-    engine.request.metadata["assurance_level"] = payload.assurance_level
-    result = engine.run(assurance_level=payload.assurance_level)
-    save_case(engine.request, result, owner_id)
+    try:
+        lock_scope(conn, f"dsr:{owner_id}")
+        existing = conn.execute(
+            "SELECT id FROM cases WHERE owner_id=? AND lower(trim(subject_email))=lower(trim(?)) AND request_type=? AND jurisdiction=? LIMIT 1",
+            (owner_id, payload.subject_email, payload.request_type.value, payload.jurisdiction),
+        ).fetchone()
+        if existing:
+            raise HTTPException(409, detail=f"Duplicate DSR detected. Existing case: {existing['id']}")
+        engine = build_engine(payload)
+        engine.request.metadata["assurance_level"] = payload.assurance_level
+        result = engine.run(assurance_level=payload.assurance_level)
+        save_case(engine.request, result, owner_id, conn=conn)
+        conn.commit()
+    finally:
+        conn.close()
     return case_detail(engine.request.request_id, request)
 
 
@@ -544,11 +590,17 @@ def approval(case_id: str, payload: ApprovalSubmission, request: Request):
     owner_id = require_access(request)
     case = get_case(case_id, owner_id)
     ledger = ledger_from_case(case)
+    principal = grc_principal(request)
+    if payload.role is not None and payload.role != principal.role:
+        raise HTTPException(403, "Client role does not match assigned role")
+    if principal.role == ActorRole.REQUESTER:
+        raise HTTPException(403, "Assigned staff role required")
     governance = GovernanceEngine(ledger)
     approval_id = f"APR-{uuid4().hex[:8]}"
     approval_request = ApprovalRequest(approval_id, case_id, payload.action, ActorRole.PRIVACY_ANALYST, payload.reason)
     governance.request(approval_request)
-    decision = governance.decide(approval_request, payload.role, payload.approved, payload.reason)
+    ledger.append(case_id, "APPROVAL_ACTOR", {"actor_id": principal.actor_id, "role": principal.role.value})
+    decision = governance.decide(approval_request, principal.role, payload.approved, payload.reason)
     if payload.action == "LEGAL_REVIEW" and decision.approved:
         conn = db()
         conn.execute(
@@ -595,15 +647,27 @@ def create_consent(payload: ConsentSubmission, request: Request):
     )
     ConsentLedger().register(consent, audit)
     conn = db()
-    conn.execute(
-        """INSERT INTO consents
-        (id, subject_email, purpose, data_categories, status, created_at, withdrawn_at, audit_json, propagation_json, owner_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (consent_id, payload.subject_email, payload.purpose, json.dumps(payload.data_categories),
-         ConsentStatus.ACTIVE.value, datetime.now(timezone.utc).isoformat(), None, json.dumps(audit.events), "[]", owner_id),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        lock_scope(conn, f"consent:{owner_id}")
+        rows = conn.execute(
+            "SELECT id, purpose, data_categories FROM consents WHERE owner_id=? AND lower(subject_email)=lower(?) AND status=?",
+            (owner_id, payload.subject_email, ConsentStatus.ACTIVE.value)).fetchall()
+        key = payload_key({"purpose": payload.purpose, "categories": payload.data_categories},
+                          unordered=("categories",))
+        for row in rows:
+            if payload_key({"purpose": row["purpose"], "categories": json.loads(row["data_categories"])},
+                           unordered=("categories",)) == key:
+                duplicate(row["id"])
+        conn.execute(
+            """INSERT INTO consents
+            (id, subject_email, purpose, data_categories, status, created_at, withdrawn_at, audit_json, propagation_json, owner_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (consent_id, payload.subject_email, payload.purpose, json.dumps(payload.data_categories),
+             ConsentStatus.ACTIVE.value, datetime.now(timezone.utc).isoformat(), None, json.dumps(audit.events), "[]", owner_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return {"consent_id": consent_id, "status": "ACTIVE", "audit_integrity": audit.verify_integrity()}
 
 
@@ -657,6 +721,9 @@ def processor_propagation(case_id: str, request: Request):
     owner_id = require_access(request)
     case = get_case(case_id, owner_id)
     ledger = ledger_from_case(case)
+    principal = grc_principal(request)
+    if principal.role not in {ActorRole.PRIVACY_ANALYST, ActorRole.LEGAL_REVIEWER, ActorRole.ADMIN}:
+        raise HTTPException(403, "Assigned staff role required")
     orchestrator = ProcessorOrchestrator(
         [ProcessorNode("Email Provider", "marketing", True, True), ProcessorNode("Analytics Provider", "analytics", True, False)],
         ledger,
@@ -683,3 +750,11 @@ def evidence(case_id: str, request: Request):
     ledger = ledger_from_case(case)
     return {"case_id": case_id, "evidence_type": "PrivacyOps case evidence", "status": case["status"],
             "audit_integrity": ledger.verify_integrity(), "events": ledger.events}
+
+
+@app.get("/grc")
+def grc_home():
+    return FileResponse(BASE_DIR / "static" / "grc.html")
+
+
+install_grc_routes(app, db, grc_principal)

@@ -6,7 +6,12 @@ from fastapi.testclient import TestClient
 from app import app
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    import app as module
+    # Trusted identity fixture; no client-provided role can establish authority.
+    monkeypatch.setattr(module, "current_user", lambda request: {"id": "google:test-reviewer"})
+    monkeypatch.setattr(module, "SESSION_SECRET", "test-only-secret-" * 4)
+    monkeypatch.setenv("GRC_ROLE_ASSIGNMENTS", '{"google:test-reviewer":"LEGAL_REVIEWER"}')
     # Enter the lifespan context so startup migrations run before requests.
     with TestClient(app) as test_client:
         yield test_client
@@ -81,8 +86,7 @@ def test_legal_review_approval_and_rejection_are_recorded(client):
             "reason": "Attempted approval by analyst",
         },
     )
-    assert rejected.status_code == 200
-    assert rejected.json()["approved"] is False
+    assert rejected.status_code == 403
 
     approved = client.post(
         f"/api/cases/{case_id}/approvals",
@@ -250,8 +254,7 @@ def test_approved_legal_review_unlocks_escalated_case_for_execution(client):
     assert created.json()["status"] == "ESCALATED"
 
     denied = client.post(f"/api/cases/{case_id}/approvals", json={"action": "LEGAL_REVIEW", "role": "PRIVACY_ANALYST", "approved": True, "reason": "Not authorised"})
-    assert denied.status_code == 200
-    assert denied.json()["approved"] is False
+    assert denied.status_code == 403
 
     approved = client.post(f"/api/cases/{case_id}/approvals", json={"action": "LEGAL_REVIEW", "role": "LEGAL_REVIEWER", "approved": True, "reason": "Retention conflict reviewed"})
     assert approved.status_code == 200

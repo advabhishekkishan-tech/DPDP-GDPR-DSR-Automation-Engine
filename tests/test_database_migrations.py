@@ -16,5 +16,5 @@ def test_migrations_are_recorded_and_repeatable():
     finally:
         conn.close()
 
-    assert versions == [1, 2, 3, 4]
-    assert names == ["create_core_tables", "ensure_record_ownership_columns", "create_legal_assessment_tables", "link_legal_decisions_to_cases"]
+    assert versions == [1, 2, 3, 4, 5, 6]
+    assert names == ["create_core_tables", "ensure_record_ownership_columns", "create_legal_assessment_tables", "link_legal_decisions_to_cases", "create_grc_tables", "record_integrity_and_risk_lifecycle"]

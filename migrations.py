@@ -88,11 +88,33 @@ def _link_legal_decisions_to_cases(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_legal_decisions_case_id ON legal_decisions(case_id)")
 
 
+def _create_grc_tables(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS grc_records (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, actor_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL, created_at TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS grc_grants (
+        id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, scope_json TEXT NOT NULL,
+        status TEXT NOT NULL, reviewer_id TEXT NOT NULL, review_json TEXT NOT NULL,
+        expires_at TEXT NOT NULL, created_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_grc_records_kind ON grc_records(kind, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_grc_grants_actor ON grc_grants(actor_id, created_at)")
+
+
+def _record_integrity_tables(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS submission_locks (
+        lock_key TEXT PRIMARY KEY)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS grc_risk_state (
+        risk_id TEXT PRIMARY KEY, status TEXT NOT NULL,
+        revision INTEGER NOT NULL)""")
+
+
 MIGRATIONS = [
     (1, "create_core_tables", _create_core_tables),
     (2, "ensure_record_ownership_columns", _ensure_owner_columns),
     (3, "create_legal_assessment_tables", _create_legal_assessment_tables),
     (4, "link_legal_decisions_to_cases", _link_legal_decisions_to_cases),
+    (5, "create_grc_tables", _create_grc_tables),
+    (6, "record_integrity_and_risk_lifecycle", _record_integrity_tables),
 ]
 
 
