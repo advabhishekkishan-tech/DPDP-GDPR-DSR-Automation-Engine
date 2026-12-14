@@ -17,6 +17,7 @@ from migrations import run_migrations
 
 from src.access_control import AccessDenied, Principal, authenticated_role
 from src.grc_workspace import install_grc_routes
+from src.record_integrity import duplicate, lock_scope, payload_key
 from src.audit import AuditLedger
 from src.consent import ConsentLedger, ConsentPropagationEngine
 from src.connectors import MockSystemConnector
@@ -253,8 +254,9 @@ def build_engine(payload: DSRSubmission):
     )
 
 
-def save_case(request, result, owner_id):
-    conn = db()
+def save_case(request, result, owner_id, conn=None):
+    own_connection = conn is None
+    conn = conn if conn is not None else db()
     conn.execute(
         """INSERT INTO cases
         (id, subject_email, request_type, jurisdiction, assurance_level, status, deadline,
@@ -268,8 +270,9 @@ def save_case(request, result, owner_id):
             json.dumps(result["audit"], default=str), request.created_at.isoformat(), owner_id,
         ),
     )
-    conn.commit()
-    conn.close()
+    if own_connection:
+        conn.commit()
+        conn.close()
 
 
 def get_case(case_id, owner_id):
@@ -443,10 +446,19 @@ def create_legal_decision(payload: LegalDecisionSubmission, request: Request):
                    "review_status": "DRAFT_FOR_HUMAN_REVIEW",
                    "notice": "Decision aid only. Confirm law applicability, provisions and outcome through human review. Saving this record does not execute the proposed outcome."})
     conn = db()
-    conn.execute("INSERT INTO legal_decisions (id, owner_id, framework, request_type, record_json, created_at, case_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                 (decision_id, owner_id, payload.framework, payload.request_type, json.dumps(record), now, payload.case_id))
-    conn.commit()
-    conn.close()
+    try:
+        lock_scope(conn, f"legal:{owner_id}")
+        submitted = payload.model_dump()
+        rows = conn.execute("SELECT id, record_json FROM legal_decisions WHERE owner_id=?", (owner_id,)).fetchall()
+        for row in rows:
+            existing = json.loads(row["record_json"])
+            if payload_key({key: existing.get(key) for key in submitted}) == payload_key(submitted):
+                duplicate(row["id"])
+        conn.execute("INSERT INTO legal_decisions (id, owner_id, framework, request_type, record_json, created_at, case_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (decision_id, owner_id, payload.framework, payload.request_type, json.dumps(record), now, payload.case_id))
+        conn.commit()
+    finally:
+        conn.close()
     return record
 
 
@@ -502,10 +514,19 @@ def create_vendor_assessment(payload: VendorRiskSubmission, request: Request):
     record.update(calculate_vendor_risk(payload))
     record.update({"id": assessment_id, "created_at": now, "owner_id": owner_id})
     conn = db()
-    conn.execute("INSERT INTO vendor_assessments (id, owner_id, vendor_name, framework, score_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                 (assessment_id, owner_id, payload.vendor_name, payload.framework, json.dumps(record), now))
-    conn.commit()
-    conn.close()
+    try:
+        lock_scope(conn, f"vendor:{owner_id}")
+        submitted = payload.model_dump()
+        rows = conn.execute("SELECT id, score_json FROM vendor_assessments WHERE owner_id=?", (owner_id,)).fetchall()
+        for row in rows:
+            existing = json.loads(row["score_json"])
+            if payload_key({key: existing.get(key) for key in submitted}, unordered=("safeguards",)) == payload_key(submitted, unordered=("safeguards",)):
+                duplicate(row["id"])
+        conn.execute("INSERT INTO vendor_assessments (id, owner_id, vendor_name, framework, score_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                     (assessment_id, owner_id, payload.vendor_name, payload.framework, json.dumps(record), now))
+        conn.commit()
+    finally:
+        conn.close()
     return record
 
 
@@ -546,17 +567,21 @@ def case_detail(case_id: str, request: Request):
 def create_case(payload: DSRSubmission, request: Request):
     owner_id = require_access(request)
     conn = db()
-    existing = conn.execute(
-        "SELECT id FROM cases WHERE owner_id=? AND lower(subject_email)=lower(?) AND request_type=? AND jurisdiction=? LIMIT 1",
-        (owner_id, payload.subject_email, payload.request_type.value, payload.jurisdiction),
-    ).fetchone()
-    conn.close()
-    if existing:
-        raise HTTPException(409, detail=f"Duplicate DSR detected. Existing case: {existing['id']}")
-    engine = build_engine(payload)
-    engine.request.metadata["assurance_level"] = payload.assurance_level
-    result = engine.run(assurance_level=payload.assurance_level)
-    save_case(engine.request, result, owner_id)
+    try:
+        lock_scope(conn, f"dsr:{owner_id}")
+        existing = conn.execute(
+            "SELECT id FROM cases WHERE owner_id=? AND lower(trim(subject_email))=lower(trim(?)) AND request_type=? AND jurisdiction=? LIMIT 1",
+            (owner_id, payload.subject_email, payload.request_type.value, payload.jurisdiction),
+        ).fetchone()
+        if existing:
+            raise HTTPException(409, detail=f"Duplicate DSR detected. Existing case: {existing['id']}")
+        engine = build_engine(payload)
+        engine.request.metadata["assurance_level"] = payload.assurance_level
+        result = engine.run(assurance_level=payload.assurance_level)
+        save_case(engine.request, result, owner_id, conn=conn)
+        conn.commit()
+    finally:
+        conn.close()
     return case_detail(engine.request.request_id, request)
 
 
@@ -622,15 +647,27 @@ def create_consent(payload: ConsentSubmission, request: Request):
     )
     ConsentLedger().register(consent, audit)
     conn = db()
-    conn.execute(
-        """INSERT INTO consents
-        (id, subject_email, purpose, data_categories, status, created_at, withdrawn_at, audit_json, propagation_json, owner_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (consent_id, payload.subject_email, payload.purpose, json.dumps(payload.data_categories),
-         ConsentStatus.ACTIVE.value, datetime.now(timezone.utc).isoformat(), None, json.dumps(audit.events), "[]", owner_id),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        lock_scope(conn, f"consent:{owner_id}")
+        rows = conn.execute(
+            "SELECT id, purpose, data_categories FROM consents WHERE owner_id=? AND lower(subject_email)=lower(?) AND status=?",
+            (owner_id, payload.subject_email, ConsentStatus.ACTIVE.value)).fetchall()
+        key = payload_key({"purpose": payload.purpose, "categories": payload.data_categories},
+                          unordered=("categories",))
+        for row in rows:
+            if payload_key({"purpose": row["purpose"], "categories": json.loads(row["data_categories"])},
+                           unordered=("categories",)) == key:
+                duplicate(row["id"])
+        conn.execute(
+            """INSERT INTO consents
+            (id, subject_email, purpose, data_categories, status, created_at, withdrawn_at, audit_json, propagation_json, owner_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (consent_id, payload.subject_email, payload.purpose, json.dumps(payload.data_categories),
+             ConsentStatus.ACTIVE.value, datetime.now(timezone.utc).isoformat(), None, json.dumps(audit.events), "[]", owner_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return {"consent_id": consent_id, "status": "ACTIVE", "audit_integrity": audit.verify_integrity()}
 
 

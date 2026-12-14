@@ -20,6 +20,7 @@ from .data_classification import DataClass, FieldPolicy, classify_fields
 from .iso27001_assessment import AssessmentRegister, ControlAssessment, ControlStatus, RiskRecord
 from .models import ActorRole
 from .privacy_policy_engine import dpia_screen
+from .record_integrity import duplicate, lock_scope, payload_key
 
 STAFF = {ActorRole.PRIVACY_ANALYST, ActorRole.LEGAL_REVIEWER, ActorRole.ADMIN}
 REQUESTERS = {ActorRole.PRIVACY_ANALYST, ActorRole.ADMIN}
@@ -63,6 +64,40 @@ class RiskInput(StrictInput):
     impact: int = Field(ge=1, le=5, strict=True)
     treatment: str = Field(min_length=3, max_length=600)
     control_ids: list[str] = Field(min_length=1, max_length=93)
+
+
+class RiskUpdate(RiskInput):
+    revision: int = Field(ge=0, strict=True)
+
+
+class RiskLifecycle(StrictInput):
+    revision: int = Field(ge=0, strict=True)
+    status: Literal["OPEN", "UNDER_REVIEW", "MITIGATING", "CLOSED", "ARCHIVED"]
+    reason: str = Field(min_length=5, max_length=400)
+
+
+RISK_FIELDS = ("asset", "scenario", "likelihood", "impact", "treatment", "control_ids")
+
+
+def risk_key(payload):
+    return payload_key({key: payload[key] for key in RISK_FIELDS},
+                       unordered=("control_ids",), casefold=True)
+
+
+def risk_rows(conn):
+    rows = conn.execute(
+        """SELECT r.id, r.actor_id, r.payload_json, r.created_at,
+            s.status, s.revision FROM grc_records r
+            LEFT JOIN grc_risk_state s ON r.id=s.risk_id
+            WHERE r.kind='RISK' ORDER BY r.created_at, r.id""").fetchall()
+    result = []
+    for row in rows:
+        payload = json.loads(row["payload_json"])
+        result.append({"id": row["id"], "actor_id": row["actor_id"],
+                       "created_at": row["created_at"], "payload": payload,
+                       "status": row["status"] or "OPEN", "revision": row["revision"] or 0,
+                       "inherent_score": payload["likelihood"] * payload["impact"]})
+    return result
 
 
 class ControlInput(StrictInput):
@@ -123,6 +158,24 @@ def install_grc_routes(app: FastAPI, db, resolve_principal):
         created = utcnow().isoformat()
         conn = db()
         try:
+            if kind == "RISK":
+                lock_scope(conn, "grc-risk-workspace")
+                for row in risk_rows(conn):
+                    if row["status"] != "ARCHIVED" and risk_key(row["payload"]) == risk_key(payload):
+                        duplicate(row["id"])
+            elif kind in {"CONTROL_PROPOSAL", "DPIA_SCREEN"}:
+                lock_scope(conn, f"grc:{kind}:{actor}")
+                rows = conn.execute(
+                    "SELECT id, payload_json FROM grc_records WHERE kind=? AND actor_id=?",
+                    (kind, actor)).fetchall()
+                for row in rows:
+                    if kind == "CONTROL_PROPOSAL" and conn.execute(
+                            "SELECT id FROM grc_records WHERE id=?", ("review-" + row["id"],)).fetchone():
+                        continue
+                    if payload_key(json.loads(row["payload_json"]),
+                                   unordered=("evidence_refs", "risk_ids")) == payload_key(
+                                       payload, unordered=("evidence_refs", "risk_ids")):
+                        duplicate(row["id"])
             conn.execute("INSERT INTO grc_records (id, kind, actor_id, payload_json, created_at) VALUES (?,?,?,?,?)",
                          (record_id, kind, actor, json.dumps(payload), created))
             conn.commit()
@@ -182,16 +235,95 @@ def install_grc_routes(app: FastAPI, db, resolve_principal):
     def iso_register(request: Request):
         require(request)
         reg = register()
+        conn = db()
+        try:
+            risks = risk_rows(conn)
+        finally:
+            conn.close()
+        groups = {}
+        for risk in risks:
+            key = risk_key(risk["payload"])
+            if risk["status"] != "ARCHIVED":
+                groups.setdefault(key, []).append(risk["id"])
+        for risk in risks:
+            related = groups.get(risk_key(risk["payload"]), []) if risk["status"] != "ARCHIVED" else []
+            risk["duplicate_of"] = related[0] if related and related[0] != risk["id"] else None
         return {"scope": reg.scope, "controls": reg.statement_of_applicability(),
-                "risks": records("RISK"), "proposals": records("CONTROL_PROPOSAL"),
+                "risks": risks, "proposals": records("CONTROL_PROPOSAL"),
                 "reviews": records("CONTROL_REVIEW")}
 
     @app.post("/api/grc/risks")
     def add_risk(payload: RiskInput, request: Request):
         actor = require(request, REQUESTERS)
         risk_id = uuid4().hex
-        risk = RiskRecord(risk_id=risk_id, owner=actor.actor_id, **payload.model_dump())
+        try:
+            risk = RiskRecord(risk_id=risk_id, owner=actor.actor_id, **payload.model_dump())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         return save("RISK", actor.actor_id, risk.__dict__, risk_id)
+
+    def change_risk(risk_id, actor, expected_revision, *, update=None, state=None, reason=""):
+        conn = db()
+        try:
+            lock_scope(conn, "grc-risk-workspace")
+            rows = risk_rows(conn)
+            row = next((item for item in rows if item["id"] == risk_id), None)
+            if row is None:
+                raise HTTPException(404, "Risk not found")
+            if row["actor_id"] != actor.actor_id and actor.role != ActorRole.ADMIN:
+                raise HTTPException(403, "Risk owner or administrator required")
+            if expected_revision != row["revision"]:
+                raise HTTPException(409, "Risk changed. Refresh the register before editing.")
+            old_payload = row["payload"]
+            status = state or row["status"]
+            updated = old_payload
+            if update is not None:
+                if row["status"] == "ARCHIVED":
+                    raise HTTPException(409, "Restore the archived risk before editing.")
+                try:
+                    updated = RiskRecord(risk_id=risk_id, owner=old_payload["owner"],
+                                         **update).__dict__
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
+            if (update is not None or (row["status"] == "ARCHIVED" and status != "ARCHIVED")):
+                for other in rows:
+                    if other["id"] != risk_id and other["status"] != "ARCHIVED" and risk_key(other["payload"]) == risk_key(updated):
+                        duplicate(other["id"])
+            if status == row["status"] and risk_key(old_payload) == risk_key(updated):
+                return row
+            revision = row["revision"] + 1
+            conn.execute("UPDATE grc_records SET payload_json=? WHERE id=? AND kind='RISK'",
+                         (json.dumps(updated), risk_id))
+            conn.execute(
+                "INSERT INTO grc_risk_state (risk_id, status, revision) VALUES (?,?,?) "
+                "ON CONFLICT(risk_id) DO UPDATE SET status=excluded.status, revision=excluded.revision",
+                (risk_id, status, revision))
+            history = {"risk_id": risk_id, "revision": revision, "previous": old_payload,
+                       "current": updated, "previous_status": row["status"],
+                       "status": status, "reason": reason or "Risk assessment edited"}
+            conn.execute("INSERT INTO grc_records (id, kind, actor_id, payload_json, created_at) VALUES (?,?,?,?,?)",
+                         (uuid4().hex, "RISK_REVISION", actor.actor_id, json.dumps(history), utcnow().isoformat()))
+            conn.commit()
+            return row | {"payload": updated, "status": status, "revision": revision,
+                          "inherent_score": updated["likelihood"] * updated["impact"]}
+        finally:
+            conn.close()
+
+    @app.post("/api/grc/risks/{risk_id}/edit")
+    def edit_risk(risk_id: str, payload: RiskUpdate, request: Request):
+        actor = require(request, REQUESTERS)
+        return change_risk(risk_id, actor, payload.revision,
+                           update=payload.model_dump(exclude={"revision"}))
+
+    @app.post("/api/grc/risks/{risk_id}/status")
+    def set_risk_status(risk_id: str, payload: RiskLifecycle, request: Request):
+        actor = require(request, REQUESTERS)
+        return change_risk(risk_id, actor, payload.revision, state=payload.status, reason=payload.reason)
+
+    @app.get("/api/grc/risks/{risk_id}/history")
+    def risk_history(risk_id: str, request: Request):
+        require(request)
+        return [row for row in records("RISK_REVISION") if row["payload"]["risk_id"] == risk_id]
 
     @app.post("/api/grc/controls")
     def propose_control(payload: ControlInput, request: Request):
@@ -244,6 +376,16 @@ def install_grc_routes(app: FastAPI, db, resolve_principal):
         grant_id = uuid4().hex
         conn = db()
         try:
+            lock_scope(conn, f"grc-grants:{actor.actor_id}")
+            current = conn.execute(
+                "SELECT id, scope_json, status, expires_at FROM grc_grants WHERE actor_id=? AND status IN ('PENDING','APPROVED')",
+                (actor.actor_id,)).fetchall()
+            key = payload_key(payload.model_dump(), unordered=("fields",))
+            for row in current:
+                if row["status"] == "APPROVED" and datetime.fromisoformat(row["expires_at"]) <= utcnow():
+                    continue
+                if payload_key(json.loads(row["scope_json"]), unordered=("fields",)) == key:
+                    duplicate(row["id"])
             conn.execute(
                 "INSERT INTO grc_grants (id, actor_id, scope_json, status, reviewer_id, review_json, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?)",
                 (grant_id, actor.actor_id, payload.model_dump_json(), "PENDING", "", "{}", "", utcnow().isoformat()))
