@@ -17,6 +17,7 @@ from migrations import run_migrations
 
 from src.access_control import AccessDenied, Principal, authenticated_role
 from src.grc_workspace import install_grc_routes
+from src import founder_demo
 from src.record_integrity import duplicate, lock_scope, payload_key
 from src.audit import AuditLedger
 from src.consent import ConsentLedger, ConsentPropagationEngine
@@ -203,7 +204,8 @@ async def security_and_activity(request: Request, call_next):
     # Resolve the session user only after downstream middleware has populated
     # request.scope["session"] so public requests remain session-safe.
     response = await call_next(request)
-    if request.url.path.startswith("/api/") and not request.url.path.startswith("/api/admin/"):
+    if (request.url.path.startswith("/api/")
+            and not request.url.path.startswith(("/api/admin/", "/api/founder-demo/"))):
         # When login is required, do not create anonymous accounts or log
         # unauthenticated API probes as ordinary user activity.
         if not REQUIRE_LOGIN or current_user(request):
@@ -320,6 +322,44 @@ def home():
     return FileResponse(BASE_DIR / "static" / "index.html")
 
 
+@app.get("/founder-demo")
+def founder_home():
+    return FileResponse(BASE_DIR / "static" / "founder.html", headers={
+        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    })
+
+
+@app.get("/founder-demo.js")
+def founder_script():
+    return FileResponse(BASE_DIR / "static" / "founder.js", media_type="application/javascript")
+
+
+@app.get("/api/founder-demo/{scenario}")
+def founder_scenario(scenario: str):
+    # Fixed scenarios only. No connection to the authenticated working records.
+    if scenario == "dsr":
+        return founder_demo.dsr(build_engine(DSRSubmission(
+            subject_email="fictional@example.com", request_type=RequestType.ERASURE,
+            jurisdiction="GDPR", assurance_level=3)))
+    if scenario == "consent":
+        return founder_demo.consent()
+    if scenario == "iso":
+        return founder_demo.iso()
+    if scenario == "dpia":
+        return founder_demo.dpia()
+    if scenario == "vendor":
+        return founder_demo.vendor(calculate_vendor_risk(VendorRiskSubmission(
+            vendor_name="Fictional Cloud Vendor", framework="BOTH",
+            service_description="Synthetic hosted analytics",
+            data_sensitivity=4, data_volume=4, access_privilege=4, cross_border=True,
+            subprocessors=True, incident_history=2, security_maturity=2,
+            contract_controls=2, retention_controls=2, rights_support=3,
+            safeguards=["Fictional access restriction", "Fictional transfer review"])))
+    if scenario in {"access", "transfer"}:
+        return founder_demo.extraction(international=scenario == "transfer")
+    raise HTTPException(404, "Unknown demonstration scenario")
+
+
 @app.get("/privacy", response_class=HTMLResponse)
 def privacy():
     return HTMLResponse("""<!doctype html><html><head><meta charset="utf-8"><title>Privacy Notice - PrivacyOps DSR Lab</title>
@@ -328,7 +368,7 @@ def privacy():
 <p><strong>Controller:</strong> Adv. Abhishek Kishan, for this portfolio demonstration.</p>
 <p>This simulator is a public proof-of-concept using synthetic/demo data. Do not enter real personal data or real data-subject requests.</p>
 <h2>What may be collected</h2><p>The application may record account/session identifiers, optional Google account name/email when Google sign-in is enabled, timestamps, HTTP method and API path for basic usage analytics. DSR and consent records entered into the simulator are stored as demo application data.</p>
-<h2>Why</h2><p>To provide the simulator, prevent cross-user access to case records, maintain auditability, understand feature usage and improve the portfolio demonstration.</p>
+<h2>Founder preview</h2><p>The public founder preview runs fixed synthetic scenarios without requiring an account or recording preview interactions in the application analytics database. Ordinary hosting request logs may still be processed. The separate practitioner workspace uses the sign-in and analytics described above.</p><h2>Why</h2><p>To provide the simulator, prevent cross-user access to case records, maintain auditability, understand feature usage and improve the portfolio demonstration.</p>
 <h2>Third parties</h2><p>If Google sign-in is enabled, Google authentication is used for account authentication. The deployment may also use infrastructure providers such as Render to host the application.</p>
 <h2>Important</h2><p>This is not a production privacy-management platform. Do not submit real customer, employee, financial, health, identity or other sensitive information.</p>
 <h2>Questions</h2><p>For privacy questions concerning this demonstration, contact the project author through the contact details published with the project.</p>
